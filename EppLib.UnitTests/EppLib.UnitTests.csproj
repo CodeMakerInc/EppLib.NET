@@ -23,6 +23,7 @@
     <Compile Include="IisExtensionLocalTest.cs" />
     <Compile Include="FuryExtensionLocalTest.cs" />
     <Compile Include="SecDNSExtensionLocalTest.cs" />
+    <Compile Include="TcpTransportTest.cs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\EppLib\EppLib.csproj">

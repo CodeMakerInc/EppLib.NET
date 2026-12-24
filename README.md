@@ -66,6 +66,23 @@ Registries that need extra data use their own subclass, such as `CiraDomainTrans
 
 Releases 1.4.1 to 1.7.0 change behavior you may depend on. Newest first:
 
+## Next release: transport limits and errors
+
+`TcpTransport` checks the 4-byte frame length header before allocating:
+
+- A length below 4, or a payload above `MaxFrameSize` (16 MiB by default), throws `EppException` and closes the connection, so call `Connect()` again before sending more commands. Before, a length with the top bit set threw `OverflowException`, and any other length up to 2 GB was allocated as sent. Raise `MaxFrameSize` if a registry really sends larger responses.
+- `Connect(sslProtocols)` now applies `sslProtocols` without a client certificate too; it used to be ignored there.
+- `Read()` and `Write()` before `Connect()` throw `EppException` instead of `NullReferenceException`. `Disconnect()` does nothing when not connected.
+- A failed connect or TLS handshake no longer leaves the socket open, and calling `Connect()` again closes the previous connection.
+- The new `ConnectTimeout` property (milliseconds) bounds the host name lookup and TCP connect. It defaults to `Timeout.Infinite`, as before. The read and write timeouts given to the constructor also bound the TLS handshake, and both still default to `Timeout.Infinite`, so a registry that stalls blocks the caller. Set them:
+
+```csharp
+var transport = new TcpTransport("epp.registry.example", 700, clientCertificate, readTimeout: 30000, writeTimeout: 30000)
+{
+    ConnectTimeout = 10000
+};
+```
+
 ## 1.7: complete DNSSEC (secDNS) support
 
 1.7.0 implements the rest of RFC 5910: DNSKEY data (`SecDNSKeyData`), removing all DNSSEC data, changing `maxSigLife`, urgent updates, and reading DNSSEC data from info responses with `SecDNSInfData.FromResponse`.
