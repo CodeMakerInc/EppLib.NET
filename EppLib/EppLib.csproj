@@ -4,7 +4,7 @@
     <TargetFrameworks>netstandard2.0;net10.0</TargetFrameworks>
     <AssemblyName>EppLib</AssemblyName>
     <PackageId>EppLib</PackageId>
-    <Version>1.10.0</Version>
+    <Version>1.11.0</Version>
     <Authors>Code Maker Inc. and Contributors</Authors>
     <Description>EppLib.NET provides a library that makes easy for registrars to interact with registries implementing the Extensible Provisioning Protocol (EPP). Includes extensions for CIRA (.CA), Nominet (.UK), IIS (.SE), Verisign Namestore, LaunchPhase and SecDNS.</Description>
     <PackageTags>epp;registrar;registry;domain;rfc5730</PackageTags>
@@ -13,7 +13,7 @@
     <RepositoryUrl>https://github.com/CodeMakerInc/EppLib.NET.git</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <PackageReadmeFile>README.md</PackageReadmeFile>
-    <PackageReleaseNotes>TcpTransport checks the frame length header before allocating: an invalid length, or a payload above the new MaxFrameSize (16 MiB by default), throws EppException and closes the connection. New ConnectTimeout (infinite by default) bounds the host name lookup and TCP connect. Connect applies sslProtocols without a client certificate too, closes any earlier connection, and no longer leaves the socket open when it fails. Read and Write before Connect throw EppException instead of NullReferenceException. See Upgrading in the README.</PackageReleaseNotes>
+    <PackageReleaseNotes>New Service.Greeting returns the greeting the registry sent on the last Connect: ServerId, ServerDate, Versions, Languages, ObjectNamespaces and ExtensionNamespaces, so you can check what the registry supports before logging in. HelloResponse has the same properties. Connect still succeeds when the greeting is malformed; reading Service.Greeting then throws XmlException.</PackageReleaseNotes>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
     <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
