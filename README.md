@@ -64,9 +64,9 @@ Registries that need extra data use their own subclass, such as `CiraDomainTrans
 
 # Upgrading
 
-Releases 1.4.1 to 1.7.0 change behavior you may depend on. Newest first:
+Some releases change behavior you may depend on. Newest first:
 
-## Next release: transport limits and errors
+## 1.10: transport limits and errors
 
 `TcpTransport` checks the 4-byte frame length header before allocating:
 
