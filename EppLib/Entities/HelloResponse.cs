@@ -13,7 +13,10 @@
 // limitations under the License.
 namespace EppLib.Entities
 {
-    public class HelloResponse : EppResponse
+    /// <summary>
+    /// The response to <see cref="Hello"/>: the same greeting the registry sends on connect.
+    /// </summary>
+    public class HelloResponse : Greeting
     {
         public HelloResponse(byte[] bytes):base(bytes)
         {

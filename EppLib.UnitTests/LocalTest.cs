@@ -144,14 +144,10 @@ namespace EppLib.Tests
             Assert.IsNull(response.Code);
             Assert.IsNull(response.Message);
 
-            /* TODO: Implement in HelloResponse
             Assert.AreEqual("Example EPP server epp.example.com", response.ServerId);
             Assert.AreEqual("2000-06-08T22:00:00.0Z", response.ServerDate);
-            Assert.AreEqual("1.0", response.Version);
-            List<string> expectedLanguages = new List<string>() { "en", "fr" };
-            CollectionAssert.AreEqual(expectedLanguages.ToArray(), response.Languages.ToArray());
-            Assert.IsTrue(response.Languages.Contains("en"));
-            Assert.IsTrue(response.Languages.Contains("fr"));
+            CollectionAssert.AreEqual(new[] { "1.0" }, response.Versions.ToArray());
+            CollectionAssert.AreEqual(new[] { "en", "fr" }, response.Languages.ToArray());
             List<string> expectedObjURI = new List<string>()
                     {
                         "urn:ietf:params:xml:ns:obj1",
@@ -159,8 +155,8 @@ namespace EppLib.Tests
                         "urn:ietf:params:xml:ns:obj3",
                     };
             CollectionAssert.AreEqual(expectedObjURI.ToArray(), response.ObjectNamespaces.ToArray());
+            CollectionAssert.AreEqual(new[] { "http://custom/obj1ext-1.0" }, response.ExtensionNamespaces.ToArray());
             // Low priority: DCP, Data Collection Policy
-            */
 
             Assert.IsNull(response.ClientTransactionId);
             Assert.IsNull(response.ServerTransactionId);
