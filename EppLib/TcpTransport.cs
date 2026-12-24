@@ -16,6 +16,7 @@ using System.Net.Sockets;
 
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 /**/
 using System.Security.Authentication;
@@ -37,6 +38,15 @@ namespace EppLib
     /// </summary>
     public class TcpTransport : ITransport
     {
+        /// <summary>
+        /// The default for <see cref="MaxFrameSize"/>: 16 MiB.
+        /// </summary>
+        public const int DefaultMaxFrameSize = 16 * 1024 * 1024;
+
+        // RFC 5734 section 4: the 4-byte length header counts itself.
+        private const int HeaderSize = 4;
+
+        private TcpClient client;
         private SslStream stream;
 
         private readonly string EPP_REGISTRY_COM;
@@ -66,29 +76,78 @@ namespace EppLib
         public RemoteCertificateValidationCallback ServerCertificateValidationCallback { get; set; }
 
         /// <summary>
+        /// The largest response payload, in bytes, that <see cref="Read"/> accepts. A frame whose length
+        /// header announces more is refused with an <see cref="EppException"/> before any of it is
+        /// allocated. Defaults to <see cref="DefaultMaxFrameSize"/>.
+        /// </summary>
+        public int MaxFrameSize { get; set; } = DefaultMaxFrameSize;
+
+        /// <summary>
+        /// How long <see cref="Connect"/> waits for the TCP connection, in milliseconds. Defaults to
+        /// <see cref="Timeout.Infinite"/>, which leaves it to the operating system. The TLS handshake
+        /// is bounded by the read and write timeouts given to the constructor.
+        /// </summary>
+        public int ConnectTimeout { get; set; } = Timeout.Infinite;
+
+        /// <summary>
         /// Connect to the registry end point
         /// </summary>
         public void Connect(SslProtocols sslProtocols)
         {
-            var client = new TcpClient(EPP_REGISTRY_COM, PORT);
+            Disconnect();
 
-            stream = new SslStream(client.GetStream(), false, ServerCertificateValidationCallback ?? ValidateServerCertificate)
-                     {
-                         ReadTimeout = READ_TIMEOUT,
-                         WriteTimeout = WRITE_TIMEOUT
-                     };
+            var tcpClient = new TcpClient();
+            SslStream sslStream = null;
 
-            if (clientCertificate != null)
+            try
             {
-                var clientCertificates = new X509CertificateCollection {clientCertificate};
+                ConnectTcp(tcpClient);
 
-                stream.AuthenticateAsClient(EPP_REGISTRY_COM, clientCertificates, sslProtocols, false);
+                sslStream = new SslStream(tcpClient.GetStream(), false, ServerCertificateValidationCallback ?? ValidateServerCertificate)
+                            {
+                                ReadTimeout = READ_TIMEOUT,
+                                WriteTimeout = WRITE_TIMEOUT
+                            };
+
+                var clientCertificates = clientCertificate != null
+                    ? new X509CertificateCollection { clientCertificate }
+                    : null;
+
+                // The protocol list applies with and without a client certificate.
+                sslStream.AuthenticateAsClient(EPP_REGISTRY_COM, clientCertificates, sslProtocols, false);
             }
-            else
+            catch
             {
-                stream.AuthenticateAsClient(EPP_REGISTRY_COM);
+                // A failed connect or handshake must not leave a socket or a half-open stream behind.
+                sslStream?.Dispose();
+                tcpClient.Dispose();
+                throw;
             }
 
+            client = tcpClient;
+            stream = sslStream;
+        }
+
+        private void ConnectTcp(TcpClient tcpClient)
+        {
+            if (ConnectTimeout == Timeout.Infinite)
+            {
+                tcpClient.Connect(EPP_REGISTRY_COM, PORT);
+                return;
+            }
+
+            var connecting = tcpClient.ConnectAsync(EPP_REGISTRY_COM, PORT);
+
+            // Waiting on the handle does not throw; Task.Wait would wrap a failure in AggregateException.
+            if (!((IAsyncResult)connecting).AsyncWaitHandle.WaitOne(ConnectTimeout))
+            {
+                // The attempt may still fail after the client is disposed; observe that failure.
+                connecting.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                throw new EppException("Timed out after " + ConnectTimeout + " ms connecting to " + EPP_REGISTRY_COM + ":" + PORT + ".");
+            }
+
+            // Rethrows the original SocketException rather than an AggregateException.
+            connecting.GetAwaiter().GetResult();
         }
 
         
@@ -98,11 +157,21 @@ namespace EppLib
         }
 
         /// <summary>
-        /// Disconnect from the registry end point
+        /// Disconnect from the registry end point. Does nothing when not connected.
         /// </summary>
         public void Disconnect()
         {
-            stream.Close();
+            if (stream != null)
+            {
+                stream.Close();
+                stream = null;
+            }
+
+            if (client != null)
+            {
+                client.Dispose();
+                client = null;
+            }
         }
 
         /// <summary>
@@ -111,24 +180,26 @@ namespace EppLib
         /// <returns></returns>
         public byte[] Read()
         {
-            var lenghtBytes = new byte[4];
-            int read = 0;
+            var connected = ConnectedStream();
 
-            while (read < 4)
+            var lenghtBytes = new byte[HeaderSize];
+
+            ReadExactly(connected, lenghtBytes, "Unexpectedly reached end of the EPP response stream.");
+
+            // Big-endian on every platform; BitConverter would follow the CPU's byte order.
+            var frameLength = ((long)lenghtBytes[0] << 24) | ((long)lenghtBytes[1] << 16) | ((long)lenghtBytes[2] << 8) | lenghtBytes[3];
+
+            if (frameLength < HeaderSize)
             {
-                var readNow = stream.Read(lenghtBytes, read, 4 - read);
-
-                if (readNow == 0)
-                {
-                    throw new EppException("Unexpectedly reached end of the EPP response stream.");
-                }
-
-                read += readNow;
+                throw new EppException("Invalid EPP frame: the length header is " + frameLength + ", smaller than the " + HeaderSize + "-byte header itself.");
             }
 
-            Array.Reverse(lenghtBytes);
+            var length = frameLength - HeaderSize;
 
-            var length = BitConverter.ToInt32(lenghtBytes, 0) - 4;
+            if (length > MaxFrameSize)
+            {
+                throw new EppException("Invalid EPP frame: " + length + " bytes exceeds the MaxFrameSize of " + MaxFrameSize + " bytes.");
+            }
 
             if (loggingEnabled)
             {
@@ -137,19 +208,7 @@ namespace EppLib
 
             var bytes = new byte[length];
 
-            var returned = 0;
-
-            while (returned != length)
-            {
-                var readNow = stream.Read(bytes, returned, length - returned);
-
-                if (readNow == 0)
-                {
-                    throw new EppException("Unexpectedly reached end of the EPP response stream.");
-                }
-
-                returned += readNow;
-            }
+            ReadExactly(connected, bytes, "Unexpectedly reached end of the EPP response stream.");
 
             if (loggingEnabled)
             {
@@ -160,23 +219,47 @@ namespace EppLib
             return bytes;
         }
 
+        private static void ReadExactly(SslStream source, byte[] buffer, string endOfStreamMessage)
+        {
+            var read = 0;
+
+            while (read < buffer.Length)
+            {
+                var readNow = source.Read(buffer, read, buffer.Length - read);
+
+                if (readNow == 0)
+                {
+                    throw new EppException(endOfStreamMessage);
+                }
+
+                read += readNow;
+            }
+        }
+
         /// <summary>
         /// Writes an XmlDocument to the transport stream
         /// </summary>
         /// <param name="s"></param>
         public void Write(XmlDocument s)
         {
+            var connected = ConnectedStream();
+
             var bytes = GetBytes(s);
 
-            var lenght = bytes.Length + 4;
+            var lenght = bytes.Length + HeaderSize;
 
-            var lenghtBytes = BitConverter.GetBytes(lenght);
-            Array.Reverse(lenghtBytes);
+            var lenghtBytes = new[]
+            {
+                (byte)(lenght >> 24),
+                (byte)(lenght >> 16),
+                (byte)(lenght >> 8),
+                (byte)lenght
+            };
 
-            stream.Write(lenghtBytes, 0, 4);
+            connected.Write(lenghtBytes, 0, HeaderSize);
 
-            stream.Write(bytes, 0, bytes.Length);
-            stream.Flush();
+            connected.Write(bytes, 0, bytes.Length);
+            connected.Flush();
 
             if (loggingEnabled)
             {
@@ -184,6 +267,16 @@ namespace EppLib
                 Debug.Log(bytes);
             }
 
+        }
+
+        private SslStream ConnectedStream()
+        {
+            if (stream == null)
+            {
+                throw new EppException("The transport is not connected. Call Connect() first.");
+            }
+
+            return stream;
         }
 
         private static byte[] GetBytes(XmlDocument s)
@@ -196,6 +289,13 @@ namespace EppLib
             if (stream!=null)
             {
                 stream.Dispose();
+                stream = null;
+            }
+
+            if (client != null)
+            {
+                client.Dispose();
+                client = null;
             }
         }
     }
