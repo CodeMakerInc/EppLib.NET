@@ -24,6 +24,8 @@ namespace EppLib
 	public class Service
 	{
 		private readonly ITransport transport;
+		private byte[] greetingBytes;
+		private Greeting greeting;
 
 		public Service(ITransport transport)
 		{
@@ -37,9 +39,30 @@ namespace EppLib
 		/// <param name="sslProtocols">TLS versions to allow; the default lets the operating system choose.</param>
         public void Connect(SslProtocols sslProtocols = SslProtocols.None)
 		{
-            transport.Connect(sslProtocols);
-			transport.Read();
+			greeting = null;
+			greetingBytes = null;
 
+            transport.Connect(sslProtocols);
+			greetingBytes = transport.Read();
+
+		}
+
+		/// <summary>
+		/// The greeting the registry sent on the last <see cref="Connect"/>, or null before that. It is
+		/// parsed on first use, so a greeting that is not valid XML throws <see cref="XmlException"/>
+		/// here and not in <see cref="Connect"/>.
+		/// </summary>
+		public Greeting Greeting
+		{
+			get
+			{
+				if (greeting == null && greetingBytes != null)
+				{
+					greeting = new Greeting(greetingBytes);
+				}
+
+				return greeting;
+			}
 		}
 
 		/// <summary>

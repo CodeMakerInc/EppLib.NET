@@ -20,6 +20,21 @@ Our library is a complete implementation of the EPP specification. Have a look a
 PM> Install-Package EppLib
 ```
 
+# Greeting
+
+After `Connect()`, `Service.Greeting` holds the greeting the registry sent, so you can check what it supports before logging in:
+
+```csharp
+service.Connect();
+
+var greeting = service.Greeting;
+// greeting.ServerId, ServerDate, Versions, Languages, ObjectNamespaces, ExtensionNamespaces
+
+var supportsDnssec = greeting.ExtensionNamespaces.Contains("urn:ietf:params:xml:ns:secDNS-1.1");
+```
+
+`service.Execute(new Hello())` returns the same properties at any time during the session.
+
 # Transfers
 
 `DomainTransfer` and `ContactTransfer` support every transfer operation in RFC 5731 and RFC 5733: `Request` (the default), `Query`, `Approve`, `Reject` and `Cancel`. Put the object's authorization code in `Password`.
