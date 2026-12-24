@@ -12,7 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 using System;
+using System.Diagnostics;
+using System.Net;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
 
 using System.Text;
 using System.Threading;
@@ -78,7 +81,7 @@ namespace EppLib
         /// <summary>
         /// The largest response payload, in bytes, that <see cref="Read"/> accepts. A frame whose length
         /// header announces more is refused with an <see cref="EppException"/> before any of it is
-        /// allocated. Defaults to <see cref="DefaultMaxFrameSize"/>.
+        /// allocated, and the connection is closed. Defaults to <see cref="DefaultMaxFrameSize"/>.
         /// </summary>
         public int MaxFrameSize { get; set; } = DefaultMaxFrameSize;
 
@@ -87,7 +90,27 @@ namespace EppLib
         /// <see cref="Timeout.Infinite"/>, which leaves it to the operating system. The TLS handshake
         /// is bounded by the read and write timeouts given to the constructor.
         /// </summary>
-        public int ConnectTimeout { get; set; } = Timeout.Infinite;
+        /// <exception cref="ArgumentOutOfRangeException">The value is below <see cref="Timeout.Infinite"/>.</exception>
+        public int ConnectTimeout
+        {
+            get { return connectTimeout; }
+            set
+            {
+                // Refused here rather than in Connect(), which closes the current connection first.
+                if (value < Timeout.Infinite)
+                {
+                    throw new ArgumentOutOfRangeException(nameof(value), value, "ConnectTimeout must be Timeout.Infinite (-1), zero or a positive number of milliseconds.");
+                }
+
+                connectTimeout = value;
+            }
+        }
+
+        private int connectTimeout = Timeout.Infinite;
+
+        // Starts one timed connection attempt. Tests replace it to control when the attempt completes.
+        internal Func<TcpClient, IPAddress, int, Task> StartConnect { get; set; } =
+            (tcpClient, address, port) => tcpClient.ConnectAsync(address, port);
 
         /// <summary>
         /// Connect to the registry end point
@@ -96,13 +119,11 @@ namespace EppLib
         {
             Disconnect();
 
-            var tcpClient = new TcpClient();
+            var tcpClient = ConnectTcp();
             SslStream sslStream = null;
 
             try
             {
-                ConnectTcp(tcpClient);
-
                 sslStream = new SslStream(tcpClient.GetStream(), false, ServerCertificateValidationCallback ?? ValidateServerCertificate)
                             {
                                 ReadTimeout = READ_TIMEOUT,
@@ -118,7 +139,7 @@ namespace EppLib
             }
             catch
             {
-                // A failed connect or handshake must not leave a socket or a half-open stream behind.
+                // A failed handshake must not leave a socket or a half-open stream behind.
                 sslStream?.Dispose();
                 tcpClient.Dispose();
                 throw;
@@ -128,26 +149,80 @@ namespace EppLib
             stream = sslStream;
         }
 
-        private void ConnectTcp(TcpClient tcpClient)
+        private TcpClient ConnectTcp()
         {
             if (ConnectTimeout == Timeout.Infinite)
             {
-                tcpClient.Connect(EPP_REGISTRY_COM, PORT);
-                return;
+                // Tries every address of the host, IPv4 and IPv6.
+                return new TcpClient(EPP_REGISTRY_COM, PORT);
             }
 
-            var connecting = tcpClient.ConnectAsync(EPP_REGISTRY_COM, PORT);
+            // Do the same here, with one time limit for the lookup and all attempts. The parameterless
+            // TcpClient is IPv4-only on .NET Framework, so each attempt uses its address's own family.
+            var elapsed = Stopwatch.StartNew();
 
-            // Waiting on the handle does not throw; Task.Wait would wrap a failure in AggregateException.
-            if (!((IAsyncResult)connecting).AsyncWaitHandle.WaitOne(ConnectTimeout))
+            var lookup = Dns.GetHostAddressesAsync(EPP_REGISTRY_COM);
+            WaitForConnect(lookup, elapsed);
+
+            SocketException lastError = null;
+
+            foreach (var address in lookup.Result)
             {
-                // The attempt may still fail after the client is disposed; observe that failure.
-                connecting.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                TcpClient tcpClient = null;
+
+                try
+                {
+                    tcpClient = new TcpClient(address.AddressFamily);
+                    WaitForConnect(StartConnect(tcpClient, address, PORT), elapsed);
+                    return tcpClient;
+                }
+                catch (SocketException e)
+                {
+                    tcpClient?.Dispose();
+                    lastError = e;
+                }
+                catch
+                {
+                    tcpClient?.Dispose();
+                    throw;
+                }
+            }
+
+            if (lastError == null)
+            {
+                throw new SocketException((int)SocketError.HostNotFound);
+            }
+
+            ExceptionDispatchInfo.Capture(lastError).Throw();
+            throw lastError; // Not reached; the compiler cannot tell that Throw() never returns.
+        }
+
+        /// <summary>
+        /// Waits for a step of the timed connect. A failed step throws its original exception.
+        /// </summary>
+        private void WaitForConnect(Task step, Stopwatch elapsed)
+        {
+            var remaining = (int)Math.Max(0, ConnectTimeout - elapsed.ElapsedMilliseconds);
+            bool completed;
+
+            try
+            {
+                completed = step.Wait(remaining);
+            }
+            catch (AggregateException)
+            {
+                completed = true;
+            }
+
+            if (!completed)
+            {
+                // The step may still fail once its client is disposed; observe that failure.
+                step.ContinueWith(t => t.Exception, TaskContinuationOptions.OnlyOnFaulted);
                 throw new EppException("Timed out after " + ConnectTimeout + " ms connecting to " + EPP_REGISTRY_COM + ":" + PORT + ".");
             }
 
             // Rethrows the original SocketException rather than an AggregateException.
-            connecting.GetAwaiter().GetResult();
+            step.GetAwaiter().GetResult();
         }
 
         
@@ -189,8 +264,11 @@ namespace EppLib
             // Big-endian on every platform; BitConverter would follow the CPU's byte order.
             var frameLength = ((long)lenghtBytes[0] << 24) | ((long)lenghtBytes[1] << 16) | ((long)lenghtBytes[2] << 8) | lenghtBytes[3];
 
+            // The rest of a refused frame is still in the stream, so the connection cannot be reused:
+            // the next Read() would take payload bytes for a header.
             if (frameLength < HeaderSize)
             {
+                Disconnect();
                 throw new EppException("Invalid EPP frame: the length header is " + frameLength + ", smaller than the " + HeaderSize + "-byte header itself.");
             }
 
@@ -198,6 +276,7 @@ namespace EppLib
 
             if (length > MaxFrameSize)
             {
+                Disconnect();
                 throw new EppException("Invalid EPP frame: " + length + " bytes exceeds the MaxFrameSize of " + MaxFrameSize + " bytes.");
             }
 

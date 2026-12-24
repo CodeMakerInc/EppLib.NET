@@ -1,6 +1,7 @@
 ﻿using EppLib.Entities;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Security;
@@ -55,6 +56,7 @@ namespace EppLib.Tests
         {
             private readonly TcpListener listener;
             private readonly Task serverTask;
+            private readonly ManualResetEventSlim clientClosed = new ManualResetEventSlim();
 
             public int Port { get; }
             public SslProtocols NegotiatedProtocol { get; private set; }
@@ -72,8 +74,9 @@ namespace EppLib.Tests
                     {
                         if (!handshake)
                         {
-                            // Accepts TCP and then says nothing, like a stalled registry.
-                            Thread.Sleep(3000);
+                            // Accepts TCP and then says nothing, like a stalled registry. The socket
+                            // stays open until the client closes it.
+                            WaitForClose(tcp);
                             return;
                         }
 
@@ -82,6 +85,33 @@ namespace EppLib.Tests
                         script(ssl);
                     }
                 });
+            }
+
+            /// <summary>Whether the client closed the connection, waiting up to the given time.</summary>
+            public bool ClientClosed(int milliseconds)
+            {
+                return clientClosed.Wait(milliseconds);
+            }
+
+            private void WaitForClose(TcpClient tcp)
+            {
+                // Longer than the test's own limit, so the server is never the first to close.
+                tcp.ReceiveTimeout = 30000;
+                var buffer = new byte[1024];
+
+                try
+                {
+                    while (tcp.GetStream().Read(buffer, 0, buffer.Length) > 0)
+                    {
+                        // Discard the ClientHello.
+                    }
+                }
+                catch (IOException e) when ((e.InnerException as SocketException)?.SocketErrorCode == SocketError.ConnectionReset)
+                {
+                    // A reset is also the client closing.
+                }
+
+                clientClosed.Set();
             }
 
             public void Dispose()
@@ -107,6 +137,11 @@ namespace EppLib.Tests
                 ServerCertificateValidationCallback = (sender, certificate, chain, errors) =>
                     certificate != null && new X509Certificate2(certificate).Thumbprint == thumbprint
             };
+        }
+
+        private static void AssertNotConnected(TcpTransport transport)
+        {
+            StringAssert.Contains(Assert.ThrowsException<EppException>(() => transport.Read()).Message, "not connected");
         }
 
         private static byte[] Header(uint length)
@@ -179,6 +214,7 @@ namespace EppLib.Tests
 
                     var error = Assert.ThrowsException<EppException>(() => transport.Read());
                     StringAssert.Contains(error.Message, "smaller than the 4-byte header");
+                    AssertNotConnected(transport);
                 }
             }
         }
@@ -200,6 +236,7 @@ namespace EppLib.Tests
 
                     var error = Assert.ThrowsException<EppException>(() => transport.Read());
                     StringAssert.Contains(error.Message, "exceeds the MaxFrameSize of 16777216 bytes");
+                    AssertNotConnected(transport);
                 }
             }
         }
@@ -226,6 +263,9 @@ namespace EppLib.Tests
                 transport.Connect(SslProtocols.None);
                 var error = Assert.ThrowsException<EppException>(() => transport.Read());
                 StringAssert.Contains(error.Message, size + " bytes exceeds the MaxFrameSize of " + (size - 1) + " bytes");
+
+                // The refused payload is still in the stream; it must not be read as the next header.
+                AssertNotConnected(transport);
             }
         }
 
@@ -254,27 +294,21 @@ namespace EppLib.Tests
         [TestCategory("Transport")]
         public void WritesABigEndianHeader()
         {
-            var received = new byte[4];
-            using (var server = new LoopbackServer(ssl =>
-            {
-                var read = 0;
-                while (read < 4)
-                {
-                    read += ssl.Read(received, read, 4 - read);
-                }
-            }))
+            var document = new XmlDocument();
+            document.LoadXml("<hello/>");
+            var expected = Frame(document.OuterXml);
+            var received = new byte[expected.Length];
+
+            using (var server = new LoopbackServer(ssl => ssl.ReadExactly(received, 0, received.Length)))
             using (var transport = Client(server.Port))
             {
                 transport.Connect(SslProtocols.None);
-                var document = new XmlDocument();
-                document.LoadXml("<hello/>");
 
                 transport.Write(document);
                 transport.Disconnect();
             }
 
-            var expected = 4 + System.Text.Encoding.UTF8.GetByteCount(new XmlDocument { InnerXml = "<hello/>" }.OuterXml);
-            CollectionAssert.AreEqual(Header((uint)expected), received);
+            CollectionAssert.AreEqual(expected, received);
         }
 
         /// <summary>
@@ -284,13 +318,36 @@ namespace EppLib.Tests
         [TestCategory("Transport")]
         public void HonoursSslProtocolsWithoutAClientCertificate()
         {
+            // Control: unrestricted, this server and client must reach TLS 1.3. Where they cannot, a
+            // TLS 1.2 result below would say nothing about the argument.
+            SslProtocols unrestricted;
+            try
+            {
+                unrestricted = Negotiate(SslProtocols.None);
+            }
+            catch (Exception e) when (e is IOException || e is AuthenticationException)
+            {
+                Assert.Inconclusive("The unrestricted control connection failed: " + e.Message);
+                return;
+            }
+
+            if (unrestricted != SslProtocols.Tls13)
+            {
+                Assert.Inconclusive("This platform negotiates " + unrestricted + " by default, not TLS 1.3.");
+            }
+
+            Assert.AreEqual(SslProtocols.Tls12, Negotiate(SslProtocols.Tls12));
+        }
+
+        private static SslProtocols Negotiate(SslProtocols clientProtocols)
+        {
             using (var server = new LoopbackServer(ssl => Send(ssl, Frame(Greeting)), SslProtocols.Tls12 | SslProtocols.Tls13))
             using (var transport = Client(server.Port))
             {
-                transport.Connect(SslProtocols.Tls12);
+                transport.Connect(clientProtocols);
                 transport.Read();
 
-                Assert.AreEqual(SslProtocols.Tls12, server.NegotiatedProtocol);
+                return server.NegotiatedProtocol;
             }
         }
 
@@ -319,9 +376,13 @@ namespace EppLib.Tests
             using (var server = new LoopbackServer(ssl => { }, handshake: false))
             using (var transport = Client(server.Port, readTimeout: 300))
             {
-                Assert.ThrowsException<IOException>(() => transport.Connect(SslProtocols.None));
+                // The server never closes first, so only the read timeout can end Connect().
+                var connecting = Task.Run(() => transport.Connect(SslProtocols.None));
+                Assert.IsTrue(((IAsyncResult)connecting).AsyncWaitHandle.WaitOne(10000), "Connect() ignored the read timeout.");
+                Assert.ThrowsException<IOException>(() => connecting.GetAwaiter().GetResult());
 
-                StringAssert.Contains(Assert.ThrowsException<EppException>(() => transport.Read()).Message, "not connected");
+                Assert.IsTrue(server.ClientClosed(5000), "The failed handshake left the socket open.");
+                AssertNotConnected(transport);
             }
         }
 
@@ -338,6 +399,90 @@ namespace EppLib.Tests
             using (var transport = new TcpTransport("127.0.0.1", port, null) { ConnectTimeout = 2000 })
             {
                 Assert.ThrowsException<SocketException>(() => transport.Connect(SslProtocols.None));
+            }
+        }
+
+        /// <summary>A connect still pending when ConnectTimeout expires is an EppException.</summary>
+        [TestMethod]
+        [TestCategory("Transport")]
+        public void ConnectTimeoutEndsAPendingConnect()
+        {
+            var pending = new TaskCompletionSource<bool>();
+            TcpClient attempted = null;
+
+            using (var transport = new TcpTransport("127.0.0.1", 700, null) { ConnectTimeout = 100 })
+            {
+                transport.StartConnect = (client, address, port) =>
+                {
+                    attempted = client;
+                    return pending.Task;
+                };
+
+                var error = Assert.ThrowsException<EppException>(() => transport.Connect(SslProtocols.None));
+
+                StringAssert.Contains(error.Message, "Timed out after 100 ms");
+                Assert.IsNotNull(attempted);
+                Assert.IsNull(attempted.Client, "The timed-out client was not disposed.");
+                AssertNotConnected(transport);
+            }
+        }
+
+        /// <summary>With ConnectTimeout set, an address that fails is followed by the host's next one.</summary>
+        [TestMethod]
+        [TestCategory("Transport")]
+        public void ConnectTimeoutTriesEveryAddress()
+        {
+            var addresses = Dns.GetHostAddresses("localhost");
+            if (addresses.Length < 2)
+            {
+                Assert.Inconclusive("localhost has only one address here.");
+            }
+
+            var attempted = new List<IPAddress>();
+            using (var transport = new TcpTransport("localhost", 700, null) { ConnectTimeout = 5000 })
+            {
+                transport.StartConnect = (client, address, port) =>
+                {
+                    Assert.AreEqual(address.AddressFamily, client.Client.AddressFamily);
+                    attempted.Add(address);
+                    return Task.FromException(new SocketException((int)SocketError.ConnectionRefused));
+                };
+
+                Assert.ThrowsException<SocketException>(() => transport.Connect(SslProtocols.None));
+            }
+
+            CollectionAssert.AreEquivalent(addresses, attempted);
+        }
+
+        /// <summary>With ConnectTimeout set, a reachable host still connects.</summary>
+        [TestMethod]
+        [TestCategory("Transport")]
+        public void ConnectsWithAConnectTimeout()
+        {
+            using (var server = new LoopbackServer(ssl => Send(ssl, Frame(Greeting))))
+            using (var transport = Client(server.Port))
+            {
+                transport.ConnectTimeout = 5000;
+                transport.Connect(SslProtocols.None);
+
+                Assert.AreEqual(Greeting, System.Text.Encoding.UTF8.GetString(transport.Read()));
+            }
+        }
+
+        /// <summary>An invalid ConnectTimeout is refused without touching the current connection.</summary>
+        [TestMethod]
+        [TestCategory("Transport")]
+        public void RejectsAnInvalidConnectTimeout()
+        {
+            using (var server = new LoopbackServer(ssl => Send(ssl, Frame(Greeting))))
+            using (var transport = Client(server.Port))
+            {
+                transport.Connect(SslProtocols.None);
+
+                Assert.ThrowsException<ArgumentOutOfRangeException>(() => transport.ConnectTimeout = -2);
+
+                Assert.AreEqual(Timeout.Infinite, transport.ConnectTimeout);
+                Assert.AreEqual(Greeting, System.Text.Encoding.UTF8.GetString(transport.Read()));
             }
         }
     }

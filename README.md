@@ -70,11 +70,11 @@ Releases 1.4.1 to 1.7.0 change behavior you may depend on. Newest first:
 
 `TcpTransport` checks the 4-byte frame length header before allocating:
 
-- A length below 4, or a payload above `MaxFrameSize` (16 MiB by default), throws `EppException`. Before, a length with the top bit set threw `OverflowException`, and any other length up to 2 GB was allocated as sent. Raise `MaxFrameSize` if a registry really sends larger responses.
+- A length below 4, or a payload above `MaxFrameSize` (16 MiB by default), throws `EppException` and closes the connection, so call `Connect()` again before sending more commands. Before, a length with the top bit set threw `OverflowException`, and any other length up to 2 GB was allocated as sent. Raise `MaxFrameSize` if a registry really sends larger responses.
 - `Connect(sslProtocols)` now applies `sslProtocols` without a client certificate too; it used to be ignored there.
 - `Read()` and `Write()` before `Connect()` throw `EppException` instead of `NullReferenceException`. `Disconnect()` does nothing when not connected.
 - A failed connect or TLS handshake no longer leaves the socket open, and calling `Connect()` again closes the previous connection.
-- The new `ConnectTimeout` property (milliseconds) bounds the TCP connect. It defaults to `Timeout.Infinite`, as before. The read and write timeouts given to the constructor also bound the TLS handshake, and both still default to `Timeout.Infinite`, so a registry that stalls blocks the caller. Set them:
+- The new `ConnectTimeout` property (milliseconds) bounds the host name lookup and TCP connect. It defaults to `Timeout.Infinite`, as before. The read and write timeouts given to the constructor also bound the TLS handshake, and both still default to `Timeout.Infinite`, so a registry that stalls blocks the caller. Set them:
 
 ```csharp
 var transport = new TcpTransport("epp.registry.example", 700, clientCertificate, readTimeout: 30000, writeTimeout: 30000)
